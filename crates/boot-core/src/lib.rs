@@ -15,4 +15,6 @@ pub mod item;
 pub mod layout;
 pub mod log;
 pub mod menu;
+pub mod sha256;
+pub mod tftp;
 pub mod splash;
