@@ -74,6 +74,16 @@ fn save_log(vol: &fs::Volume, when: &str) {
     }
 }
 
+/// One numbered line of the boot log in plain words (owner 2026-12-02: "add more clear boot logs"). There are seven steps; a log that stops after
+/// step N says where the start stopped. The older free-form lines are KEPT beside these (the QEMU tests read them). To remove: delete the `step!`
+/// lines and this macro; nothing else depends on them.
+macro_rules! step {
+    ($n:expr, $($arg:tt)*) => { say!("BOOT STEP {}/7: {}\n", $n, format_args!($($arg)*)) };
+}
+
+/// What a person can try when a start failed, printed on screen and kept in the log (plain words, no jargon).
+const WHAT_TO_TRY: &str = "WHAT TO TRY: 1) press the menu key during the logo and choose \"IYAKKI (previous version)\"; 2) choose \"safe graphics\"; 3) the log of this start is the file EFI/iyakki-boot/last-boot.log on the boot volume: open it on another computer and send it.";
+
 #[global_allocator]
 static ALLOCATOR: sys::Pool = sys::Pool;
 
@@ -206,12 +216,17 @@ fn start_item(c: &Ctx, item: &Item, tree: &str) -> Result<Status, String> {
                         }
                     }
                     say!("start: {} kernel={} tree={} initrds={} cmdline={}\n", item.id, kernel, tree, initrds.len(), line);
-                    let initrd = read_initrds(c, &initrds)?;
+                    step!(6, "reading the kernel {kernel} and {} RAM disk file(s) from the boot volume", initrds.len());
+                    let initrd = read_initrds(c, &initrds).inspect_err(|e| step!(6, "FAILED: {e}"))?;
+                    if let Some(d) = &initrd {
+                        step!(6, "RAM disk read: {} MB", d.len() / 1_048_576);
+                    }
                     let fdt = match &e.fdt {
                         Some(p) => Some(c.vol.read(p, MAX_FDT).ok_or_else(|| format!("device tree {p} cannot be read"))?),
                         None => None,
                     };
                     save_log(&c.vol, "about to start"); // the file now ends with the start line above: a kernel that never draws is still named
+                    step!(7, "starting the kernel; if the screen then stays on the logo the kernel was handed over and drew nothing (this line is the last of the log)");
                     launch::start(c.vol.handle, &kernel, Some(&line), initrd, fdt)
                 }
                 Kind::Chain => {
@@ -249,10 +264,12 @@ fn start_item(c: &Ctx, item: &Item, tree: &str) -> Result<Status, String> {
 fn run() -> Status {
     let secure = sys::secure_boot();
     say!("boot: loader started, secure boot {}\n", if secure { "on" } else { "off" });
+    step!(1, "the IYAKKI boot loader started (Secure Boot {})", if secure { "on" } else { "off" });
     let Some(li) = sys::protocol::<LoadedImage>(sys::image(), &LOADED_IMAGE_PROTOCOL_GUID) else { halt("no loaded-image protocol") };
     let dev = unsafe { (*li).device_handle };
     let own = own_path(li);
     let Some(vol) = fs::Volume::open(dev) else { halt("the boot volume cannot be opened") };
+    step!(2, "the boot volume was opened (this loader is {own})");
 
     // configuration: a missing or broken file never stops the start, the built-in entries are used
     let bytes = vol.read(CONFIG_PATH, MAX_FILE + 1);
@@ -262,6 +279,7 @@ fn run() -> Status {
         (None, true) => say!("config: {CONFIG_PATH} not found; built-in entries used\n"),
         (None, false) => say!("config: {CONFIG_PATH} read\n"),
     }
+    step!(3, "the boot menu file {CONFIG_PATH} was {}", match (&loaded.error, loaded.fallback) { (Some(_), _) => "BROKEN: the built-in menu is used", (None, true) => "NOT FOUND: the built-in menu is used", (None, false) => "read" });
     let mut cfg = loaded.config;
     // entries that cannot work here are left out: a `requires` file that is not on the volume, firmware setup the firmware cannot do
     let dropped = cfg.drop_unavailable(|p| vol.exists(p), vars::firmware_setup_supported());
@@ -276,6 +294,7 @@ fn run() -> Status {
     save_log(&vol, "config read; next: the hardware listing");
     hwlog::summary(&|where_| save_log(&vol, where_));
     save_log(&vol, "devices listed");
+    step!(4, "this computer was described in the log (lines starting hw:)");
 
     // other systems
     let found = if cfg.scan { scan::scan(dev, &own) } else { Vec::new() };
@@ -350,10 +369,12 @@ fn run() -> Status {
     let (mut idx, mut auto) = match decision {
         Decision::Boot { index, why } => {
             say!("decide: start {} ({})\n", c.items[index].id, match why { Why::HoldKey => "hold key", Why::OneShot => "one-shot", Why::Default => "default" });
+            step!(5, "chosen: {} ({})", c.items[index].title, match why { Why::HoldKey => "a key was held", Why::OneShot => "it was asked for at the last restart", Why::Default => "the default entry" });
             (index, why == Why::Default)
         }
         Decision::Menu { selected, timeout_secs } => {
             say!("decide: menu{}\n", if wait.is_some() { " (waiting)" } else { "" });
+            step!(5, "the menu is open{}", if wait.is_some() { " and waits for a choice (the last starts were not confirmed good)" } else { "" });
             menu(&c, selected, timeout_secs, wait.is_some(), notice)
         }
         Decision::Nothing => halt("nothing can be started"),
@@ -386,6 +407,8 @@ fn run() -> Status {
             Err(e) => write!(msg, "{} was not started: {e}", item.title).ok(),
         };
         say!("boot: {msg}\n");
+        // a start that came back is a failed start: say it in plain words and what to try (kept in the log)
+        say!("BOOT FAILED: {msg}\n{WHAT_TO_TRY}\n");
         save_log(&c.vol, "the start came back");
         // it came back: never loop, wait for the person
         (idx, _) = menu(&c, idx, None, true, Some(&msg));
