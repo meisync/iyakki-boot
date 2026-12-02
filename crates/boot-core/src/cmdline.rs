@@ -97,6 +97,31 @@ fn key_of(p: &str) -> &str {
     p.split('=').next().unwrap_or(p)
 }
 
+/// The GPT partition GUID of the volume the loader started from, in the form the kernel prints as `PARTUUID` (lower case), read from the
+/// firmware's text for that volume's device path (`.../HD(2,GPT,<guid>,0x1000,0x100000)`). `None` for an MBR partition, for a path without a
+/// partition node and for text that is not a GUID.
+///
+/// WHY (2026-12-02): the system must know WHICH DISK it was started from, to use that disk's data volume and not another's. Only the lean first
+/// stage left a marker for it; a stick started in the full mode on a MacBook Pro that had an older IYAKKI on its own disk used the Mac's data (the
+/// sign-in with the stick's password failed). The loader passes this GUID as `iyakki.bootpart=<guid>`; the storage code reads it. To remove:
+/// delete this function, its call in the boot-uefi crate, and the reader in `iyakki-storage`.
+pub fn partuuid_from_path_text(path: &str) -> Option<String> {
+    let at = path.rfind("HD(")?;
+    let inner = path[at + 3..].split(')').next()?;
+    let mut parts = inner.split(',');
+    let (_number, kind, guid) = (parts.next()?, parts.next()?, parts.next()?);
+    if kind != "GPT" {
+        return None;
+    }
+    let g = guid.to_ascii_lowercase();
+    let shape = [8usize, 4, 4, 4, 12];
+    let groups: Vec<&str> = g.split('-').collect();
+    if groups.len() != 5 || groups.iter().zip(shape).any(|(s, n)| s.len() != n || !s.bytes().all(|b| b.is_ascii_hexdigit())) {
+        return None;
+    }
+    Some(g)
+}
+
 /// The line without its serial console parameters (`console=ttyS0,115200` and the like); the count of those dropped. The loader
 /// applies it on Apple firmware: Macs have no serial port, and on the 2016-2017 MacBook Pros `ttyS0` is the serial link of the
 /// Bluetooth chip, so a kernel console there writes the kernel's messages into the Bluetooth controller (seen 2026-11-08 on a
@@ -163,6 +188,21 @@ pub fn apply(base: &str, edits: &[Edit], rules: &Rules) -> Result<String, CmdErr
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_partition_the_loader_started_from_is_read_from_the_firmwares_device_path_text() {
+        let usb = "PciRoot(0x0)/Pci(0x1C,0x4)/Pci(0x0,0x0)/USB(0x3,0x0)/HD(2,GPT,7C8130A9-2B0D-4E7D-B116-8210629A84AB,0x1000,0x100000)";
+        assert_eq!(partuuid_from_path_text(usb).as_deref(), Some("7c8130a9-2b0d-4e7d-b116-8210629a84ab"), "lower case, as the kernel prints PARTUUID");
+        // the LAST hard-drive node counts (a path can carry more than one)
+        assert_eq!(partuuid_from_path_text("A/HD(1,GPT,11111111-2222-3333-4444-555555555555,0x1,0x2)/B/HD(2,GPT,AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE,0x3,0x4)").as_deref(), Some("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"));
+        // an MBR partition has no GUID, a path without a partition and the firmware's `?` give nothing
+        assert_eq!(partuuid_from_path_text("PciRoot(0x0)/HD(1,MBR,0x1234ABCD,0x800,0x100)"), None);
+        assert_eq!(partuuid_from_path_text("PciRoot(0x0)/Pci(0x1,0x0)"), None);
+        assert_eq!(partuuid_from_path_text("?"), None);
+        // not a GUID: refused, nothing half-parsed is put on a command line
+        assert_eq!(partuuid_from_path_text("HD(2,GPT,NOT-A-GUID,0x1,0x2)"), None);
+        assert_eq!(partuuid_from_path_text("HD(2,GPT,7C8130A9-2B0D-4E7D-B116-8210629A84AB-extra,0x1,0x2)"), None);
+    }
+
     #[test]
     fn the_serial_console_is_dropped_on_request_and_nothing_else_moves() {
         let line = "console=tty0 console=ttyS0,115200 panic=20 quiet loglevel=3 iyakki.root=boot";

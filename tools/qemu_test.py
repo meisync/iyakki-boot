@@ -231,7 +231,10 @@ def t_default(s):
         need(m, "the default entry did not start:\n" + vm.text()[-1500:])
         size, h = s.initrds["current"]
         need(m.group(1) == "\\current\\vmlinuz", f"wrong kernel path {m.group(1)}")
-        need(m.group(2) == "console=ttyS0 test=1", f"wrong command line {m.group(2)!r}")
+        # the loader adds `iyakki.bootpart=<GPT partition GUID of the volume it started from>` (2026-12-02): the system uses the data volume of that disk;
+        # everything before it must be exactly the entry's own command line, and the GUID must be a real one
+        import re as _re
+        need(_re.fullmatch(r"console=ttyS0 test=1 iyakki\.bootpart=[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", m.group(2)) is not None, f"wrong command line {m.group(2)!r}")
         need(int(m.group(3)) == size and int(m.group(4), 16) == h, f"initrd differs: {m.group(3)} {m.group(4)} vs {size} {h:08x}")
         need("start: current kernel=/current/vmlinuz tree=current" in vm.text(), "start line missing")
     finally:
