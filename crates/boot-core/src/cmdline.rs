@@ -5,6 +5,7 @@
 //! This is deliberate: quoting and escaping rules differ between boot loaders, the kernel and init systems, so a line with them
 //! would mean different things on different systems. Forbidding them keeps one line portable and the split exact.
 
+use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt;
@@ -97,9 +98,11 @@ fn key_of(p: &str) -> &str {
     p.split('=').next().unwrap_or(p)
 }
 
-/// The GPT partition GUID of the volume the loader started from, in the form the kernel prints as `PARTUUID` (lower case), read from the
-/// firmware's text for that volume's device path (`.../HD(2,GPT,<guid>,0x1000,0x100000)`). `None` for an MBR partition, for a path without a
-/// partition node and for text that is not a GUID.
+/// The `PARTUUID` of the volume the loader started from, in the form the kernel prints it (lower case), read from the firmware's text for
+/// that volume's device path: a GPT partition's GUID (`.../HD(2,GPT,<guid>,0x1000,0x100000)`), or for an MBR partition (`HD(1,MBR,0x41465300,
+/// 0x800,0x100)`) the 32-bit disk signature as 8 hex digits, a dash and the partition number as 2 hex digits (`41465300-01`, how Linux names
+/// an MBR partition; KI-3941). `None` for a path without a partition node, for text that is not a GUID or a signature, and for an MBR signature
+/// of 0 (an unsigned disk names nothing).
 ///
 /// WHY (2026-12-02): the system must know WHICH DISK it was started from, to use that disk's data volume and not another's. Only the lean first
 /// stage left a marker for it; a stick started in the full mode on a MacBook Pro that had an older IYAKKI on its own disk used the Mac's data (the
@@ -109,7 +112,13 @@ pub fn partuuid_from_path_text(path: &str) -> Option<String> {
     let at = path.rfind("HD(")?;
     let inner = path[at + 3..].split(')').next()?;
     let mut parts = inner.split(',');
-    let (_number, kind, guid) = (parts.next()?, parts.next()?, parts.next()?);
+    let (number, kind, guid) = (parts.next()?, parts.next()?, parts.next()?);
+    if kind == "MBR" {
+        let sig = guid.strip_prefix("0x").or_else(|| guid.strip_prefix("0X")).unwrap_or(guid);
+        let n: u32 = number.parse().ok().filter(|n| (1..=255).contains(n))?;
+        let v = u32::from_str_radix(sig, 16).ok().filter(|v| *v != 0 && !sig.is_empty() && sig.len() <= 8)?;
+        return Some(format!("{v:08x}-{n:02x}"));
+    }
     if kind != "GPT" {
         return None;
     }
@@ -194,8 +203,19 @@ mod tests {
         assert_eq!(partuuid_from_path_text(usb).as_deref(), Some("7c8130a9-2b0d-4e7d-b116-8210629a84ab"), "lower case, as the kernel prints PARTUUID");
         // the LAST hard-drive node counts (a path can carry more than one)
         assert_eq!(partuuid_from_path_text("A/HD(1,GPT,11111111-2222-3333-4444-555555555555,0x1,0x2)/B/HD(2,GPT,AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE,0x3,0x4)").as_deref(), Some("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"));
-        // an MBR partition has no GUID, a path without a partition and the firmware's `?` give nothing
-        assert_eq!(partuuid_from_path_text("PciRoot(0x0)/HD(1,MBR,0x1234ABCD,0x800,0x100)"), None);
+        // an MBR partition: the kernel's PARTUUID is the 4-byte disk signature as 8 lower-case hex digits, a dash and the partition number
+        // as 2 hex digits (KI-3941: the stick and the internal disk both hold IYAKKI-BOOT; the first stage must know which one started us)
+        assert_eq!(partuuid_from_path_text("PciRoot(0x0)/HD(1,MBR,0x1234ABCD,0x800,0x100)").as_deref(), Some("1234abcd-01"));
+        assert_eq!(partuuid_from_path_text("PciRoot(0x0)/USB(0x3,0x0)/HD(2,MBR,0x41465300,0x800,0x100)").as_deref(), Some("41465300-02"));
+        assert_eq!(partuuid_from_path_text("HD(10,MBR,0xA,0x1,0x2)").as_deref(), Some("0000000a-0a"), "short signature padded, number in hex");
+        assert_eq!(partuuid_from_path_text("HD(1,MBR,1234ABCD,0x1,0x2)").as_deref(), Some("1234abcd-01"), "firmware text without the 0x");
+        // an MBR disk signature of 0 is no identity (the kernel prints 00000000-01 for an unsigned disk): nothing is passed
+        assert_eq!(partuuid_from_path_text("HD(1,MBR,0x0,0x1,0x2)"), None);
+        assert_eq!(partuuid_from_path_text("HD(1,MBR,0x123456789,0x1,0x2)"), None, "more than 32 bits");
+        assert_eq!(partuuid_from_path_text("HD(1,MBR,0xZZ,0x1,0x2)"), None);
+        assert_eq!(partuuid_from_path_text("HD(0,MBR,0x1234ABCD,0x1,0x2)"), None, "partition numbers start at 1");
+        assert_eq!(partuuid_from_path_text("HD(256,MBR,0x1234ABCD,0x1,0x2)"), None, "an MBR has 4 primary slots; logical ones are not a boot volume");
+        // a path without a partition and the firmware's `?` give nothing
         assert_eq!(partuuid_from_path_text("PciRoot(0x0)/Pci(0x1,0x0)"), None);
         assert_eq!(partuuid_from_path_text("?"), None);
         // not a GUID: refused, nothing half-parsed is put on a command line

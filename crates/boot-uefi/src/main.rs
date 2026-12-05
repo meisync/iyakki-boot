@@ -217,7 +217,7 @@ fn start_item(c: &Ctx, item: &Item, tree: &str) -> Result<Status, String> {
                     }
                     // which partition this loader started from, so the system uses the data volume of THAT disk (2026-12-02: a stick started on a Mac
                     // that had an older IYAKKI on its own disk used the Mac's data). `iyakki.bootpart=<GPT partition GUID>`; see
-                    // `boot_core::cmdline::partuuid_from_path_text`. Nothing is added for an MBR volume or when the firmware gives no path.
+                    // `boot_core::cmdline::partuuid_from_path_text`. An MBR volume gives `<signature>-<partition number>` (KI-3941); nothing is added when the firmware gives no path.
                     if let Some(g) = boot_core::cmdline::partuuid_from_path_text(&hwlog::path_text(c.vol.handle)) {
                         line.push_str(&format!(" iyakki.bootpart={g}"));
                         step!(5, "this loader started from partition {g}; the system is told so it uses the data volume of the same disk");
